@@ -1,0 +1,736 @@
+{
+  "name": "01 New Ticket Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## New ticket agent\n\nReceives a helpdesk webhook, classifies the ticket, answers it from a knowledge base of resolved tickets, and hands anything risky to a human group.\n\n1. Webhook and ticket details\n2. Classification (type, automated message, legal topic)\n3. Routing rules\n4. Support agent with knowledge base search\n5. Reply and resolve, or hand off to a human\n6. Outcome logged for analytics",
+        "height": 300,
+        "width": 700,
+        "color": 7
+      },
+      "id": "b2b1c070-fea9-56d7-8067-fa1451b4ddce",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1700,
+        -80
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "helpdesk-ticket-created",
+        "options": {}
+      },
+      "id": "259ebd49-075a-57a9-b0e9-6da7037584e5",
+      "name": "Ticket Created Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1700,
+        300
+      ],
+      "webhookId": "980cc016-cd5f-5296-998d-cb0742c2fec1"
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "ticketId": "={{ $json.body.ticket_id }}"
+      },
+      "id": "c019eb6b-cfc5-509b-ab20-66db01bf7a87",
+      "name": "Get Ticket",
+      "type": "n8n-nodes-base.freshdesk",
+      "typeVersion": 1,
+      "position": [
+        -1460,
+        300
+      ],
+      "credentials": {
+        "freshdeskApi": {
+          "name": "Helpdesk account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Subject: {{ $json.subject }}\n\nMessage:\n{{ $json.description_text }}",
+        "hasOutputParser": true,
+        "messages": {
+          "messageValues": [
+            {
+              "message": "You classify support tickets. Read the ticket and return JSON only.\n\nFields:\n- ticket_type: exactly one of \"Account & Access\", \"Billing\", \"Bug\", \"Integrations\", \"Compliance\", \"Cancellation\", \"How To\", \"Feature Request\", \"Spam\", \"Other\".\n- skip_answering: true when the message is automated (auto reply, out of office, delivery failure, system notice) or has no real question from a person.\n- requires_legal_escalation: true when the message asks for legal advice, cites laws or regulations, threatens legal action or is a data protection request.\n\nRules:\n- Errors, crashes and broken behaviour are \"Bug\".\n- Payments, invoices, refunds and pricing are \"Billing\".\n- APIs, webhooks and third party tools are \"Integrations\".\n- When unsure, use \"Other\".\n"
+            }
+          ]
+        }
+      },
+      "id": "b728eeaa-b6ca-5475-8ca4-11c9ee06717b",
+      "name": "Classify Ticket",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.5,
+      "position": [
+        -1220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-4.1-mini",
+          "mode": "list",
+          "cachedResultName": "gpt-4.1-mini"
+        },
+        "options": {
+          "temperature": 0
+        }
+      },
+      "id": "036ec432-b0b4-5d06-9752-257b123c9e02",
+      "name": "Classifier Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        -1260,
+        520
+      ],
+      "credentials": {
+        "openAiApi": {
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"ticket_type\": {\n      \"type\": \"string\"\n    },\n    \"skip_answering\": {\n      \"type\": \"boolean\"\n    },\n    \"requires_legal_escalation\": {\n      \"type\": \"boolean\"\n    }\n  },\n  \"required\": [\n    \"ticket_type\",\n    \"skip_answering\",\n    \"requires_legal_escalation\"\n  ]\n}"
+      },
+      "id": "f38a78d4-c800-528d-8b3f-d2bed9af1adb",
+      "name": "Classifier Output",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [
+        -1100,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Decide where the ticket goes before any AI reply is written.\n// EDIT HERE: map your own helpdesk group ids (0 = not configured).\nconst GROUPS = { default: 0, billing: 0, technical: 0, compliance: 0, cancellations: 0 };\nconst TYPE_TO_GROUP = {\n  'Account & Access': 'default',\n  'Billing': 'billing',\n  'Bug': 'technical',\n  'Integrations': 'technical',\n  'Compliance': 'compliance',\n  'Cancellation': 'cancellations',\n};\n// Senders that always go to a person (VIP accounts, pilots, regulated customers).\nconst ALWAYS_HUMAN_DOMAINS = ['example-vip.com'];\nconst FREE_MAIL = new Set(['gmail.com', 'outlook.com', 'yahoo.com', 'icloud.com', 'hotmail.com']);\n\nconst ticket = $('Get Ticket').item.json;\nconst c = $json.output || {};\nconst email = String(ticket.requester?.email || ticket.email || '').toLowerCase();\nconst domain = email.split('@')[1] || '';\nconst vip = ALWAYS_HUMAN_DOMAINS.includes(domain) && !FREE_MAIL.has(domain);\n\nconst reasons = [];\nif (c.skip_answering) reasons.push('automated or empty message');\nif (c.requires_legal_escalation) reasons.push('legal or compliance topic');\nif (vip) reasons.push('account handled by a person');\n\nconst key = c.requires_legal_escalation ? 'compliance' : (TYPE_TO_GROUP[c.ticket_type] || 'default');\nreturn [{ json: {\n  ticket_id: ticket.id,\n  subject: ticket.subject,\n  description: ticket.description_text,\n  requester_email: email,\n  ticket_type: c.ticket_type,\n  needs_human: reasons.length > 0,\n  handoff_reason: reasons.join(', '),\n  group_id: GROUPS[key] || GROUPS.default,\n  skip_answering: !!c.skip_answering,\n} }];"
+      },
+      "id": "39258f97-45f9-52d3-8ccb-765491457131",
+      "name": "Route Ticket",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -860,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.needs_human }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a217c01c-9608-5532-a88c-b15ad86001a0",
+      "name": "Needs Human Now?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -620,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turn the raw conversations list into a short, clean transcript for the agent.\nconst items = $input.all().flatMap(i => Array.isArray(i.json.body) ? i.json.body : (Array.isArray(i.json) ? i.json : []));\nconst clean = (t) => String(t || '')\n  .replace(/\\n\\s*On .{0,120} wrote:[\\s\\S]*$/i, '')\n  .replace(/\\n\\s*From:\\s[\\s\\S]*$/i, '')\n  .replace(/\\s+\\n/g, '\\n')\n  .trim();\nconst history = items\n  .filter(m => !m.private)\n  .sort((a, b) => new Date(a.created_at) - new Date(b.created_at))\n  .map(m => `[${m.created_at}] ${m.incoming ? 'customer' : 'support'}: ${clean(m.body_text)}`)\n  .join('\\n---\\n');\nconst t = $('Route Ticket').item.json;\nreturn [{ json: { ...t, history } }];"
+      },
+      "id": "8061abad-c6fa-5344-9a95-6e5882edab5f",
+      "name": "Build Conversation History",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -380,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://' + $env.HELPDESK_DOMAIN + '.freshdesk.com/api/v2/tickets/{{ $json.ticket_id }}/conversations' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth"
+      },
+      "id": "16158788-142c-5434-bb5e-4c7abd3ec900",
+      "name": "Get Conversations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -380,
+        300
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Helpdesk API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Ticket {{ $json.ticket_id }}\nSubject: {{ $json.subject }}\n\nCustomer message:\n{{ $json.description }}\n\nConversation so far:\n{{ $json.history }}",
+        "hasOutputParser": true,
+        "options": {
+          "systemMessage": "You are a customer support specialist for a software product. You write replies that are safe to send to customers without editing.\n\nTOOLS\n- Always search the knowledge base with the customer's question before you write anything.\n- Use only what the search returns. If it does not contain a clear answer, set if_human_needed to true.\n\nSTYLE\n- British English, short paragraphs, plain and friendly.\n- Simple HTML only: <br>, <b>, <i>, <a href=\"...\">.\n- Ask the customer to reply and confirm whether the steps worked.\n- Never mention AI, tools, searches, internal teams, other customers or other tickets.\n- Never include ticket numbers other than the current one.\n\nWHEN A PERSON MUST TAKE OVER (if_human_needed = true)\n- Changes to account ownership, permissions, security settings or single sign on.\n- Refunds, contract changes or anything legal.\n- The customer is upset or has complained before.\n- You are not sure the answer is correct.\n\nOUTPUT\nReturn JSON with: answer (HTML reply), if_human_needed (boolean), summary (maximum 15 words, for internal analytics).\n"
+        }
+      },
+      "id": "e6c6132c-986d-565d-957a-577309537d1d",
+      "name": "Support Agent",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        -120,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "value": "gpt-4.1-mini",
+          "mode": "list",
+          "cachedResultName": "gpt-4.1-mini"
+        },
+        "options": {
+          "temperature": 0.2
+        }
+      },
+      "id": "abe93410-c70d-593e-ad80-96deda586f9a",
+      "name": "Agent Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        -160,
+        660
+      ],
+      "credentials": {
+        "openAiApi": {
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "retrieve-as-tool",
+        "toolDescription": "Search resolved support tickets for proven solutions and known fixes. Returns short summaries.",
+        "qdrantCollection": {
+          "__rl": true,
+          "value": "support_kb",
+          "mode": "list",
+          "cachedResultName": "support_kb"
+        },
+        "topK": 5,
+        "options": {
+          "contentPayloadKey": "content"
+        }
+      },
+      "id": "be3ed891-0b4b-56d3-82ae-c7f64b823d71",
+      "name": "Knowledge Base Search",
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreQdrant",
+      "typeVersion": 1.3,
+      "position": [
+        60,
+        660
+      ],
+      "credentials": {
+        "qdrantApi": {
+          "name": "Qdrant account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": {}
+      },
+      "id": "f0402a1b-c23a-5c21-967e-0ca557c96def",
+      "name": "Embeddings",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        60,
+        860
+      ],
+      "credentials": {
+        "openAiApi": {
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\n  \"type\": \"object\",\n  \"properties\": {\n    \"answer\": {\n      \"type\": \"string\",\n      \"description\": \"Reply as simple HTML\"\n    },\n    \"if_human_needed\": {\n      \"type\": \"boolean\"\n    },\n    \"summary\": {\n      \"type\": \"string\"\n    }\n  },\n  \"required\": [\n    \"answer\",\n    \"if_human_needed\",\n    \"summary\"\n  ]\n}"
+      },
+      "id": "b19e905b-7011-5324-a6a5-fb0bb6bc400e",
+      "name": "Agent Output",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.2,
+      "position": [
+        240,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.output.if_human_needed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "5862dc46-5343-5454-ab9d-8f33e0496222",
+      "name": "Agent Needs Human?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        200,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $env.HELPDESK_DOMAIN + '.freshdesk.com/api/v2/tickets/{{ $('Build Conversation History').item.json.ticket_id }}/reply' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ body: $json.output.answer }) }}"
+      },
+      "id": "81c5e274-aad6-5a38-a2a7-6f9c16c3eb63",
+      "name": "Send Answer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        520
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Helpdesk API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ 'https://' + $env.HELPDESK_DOMAIN + '.freshdesk.com/api/v2/tickets/{{ $('Build Conversation History').item.json.ticket_id }}' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ status: 4, tags: [\"resolved_by_ai\"] }) }}"
+      },
+      "id": "ebcc35bb-89aa-5664-836e-5f6d8aabfd35",
+      "name": "Mark Resolved",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        520
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Helpdesk API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "tableId": "ticket_outcomes",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "ticket_id",
+              "fieldValue": "={{ $('Build Conversation History').item.json.ticket_id }}"
+            },
+            {
+              "fieldId": "outcome",
+              "fieldValue": "resolved_by_ai"
+            },
+            {
+              "fieldId": "summary",
+              "fieldValue": "={{ $('Support Agent').item.json.output.summary }}"
+            }
+          ]
+        }
+      },
+      "id": "42bbc704-c3c1-5279-b32a-732275e9b40d",
+      "name": "Log Resolution",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        960,
+        520
+      ],
+      "credentials": {
+        "supabaseApi": {
+          "name": "Analytics database"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://' + $env.HELPDESK_DOMAIN + '.freshdesk.com/api/v2/tickets/{{ $('Build Conversation History').item.json.ticket_id }}/reply' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ body: \"Thanks for your message. A member of our support team is reviewing this and will reply shortly.\" }) }}"
+      },
+      "id": "7544e5ec-43bb-54f5-94d0-5be33aa5d969",
+      "name": "Send Holding Reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        320
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Helpdesk API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ 'https://' + $env.HELPDESK_DOMAIN + '.freshdesk.com/api/v2/tickets/{{ $json.ticket_id || $('Route Ticket').item.json.ticket_id }}' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ group_id: $('Route Ticket').item.json.group_id, status: 2 }) }}"
+      },
+      "id": "13a4fb9b-e65c-54aa-901c-e88024c64192",
+      "name": "Assign To Human Group",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        200
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Helpdesk API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "tableId": "ticket_outcomes",
+        "fieldsUi": {
+          "fieldValues": [
+            {
+              "fieldId": "ticket_id",
+              "fieldValue": "={{ $('Route Ticket').item.json.ticket_id }}"
+            },
+            {
+              "fieldId": "outcome",
+              "fieldValue": "escalated_to_human"
+            },
+            {
+              "fieldId": "summary",
+              "fieldValue": "={{ $('Route Ticket').item.json.handoff_reason || 'agent asked for a person' }}"
+            }
+          ]
+        }
+      },
+      "id": "17c17367-4206-5991-bafa-b26ce6c8f8ea",
+      "name": "Log Escalation",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        960,
+        200
+      ],
+      "credentials": {
+        "supabaseApi": {
+          "name": "Analytics database"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Ticket Created Webhook": {
+      "main": [
+        [
+          {
+            "node": "Get Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Ticket": {
+      "main": [
+        [
+          {
+            "node": "Classify Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Ticket": {
+      "main": [
+        [
+          {
+            "node": "Route Ticket",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Ticket": {
+      "main": [
+        [
+          {
+            "node": "Needs Human Now?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classifier Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Classify Ticket",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classifier Output": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Classify Ticket",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Human Now?": {
+      "main": [
+        [
+          {
+            "node": "Assign To Human Group",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Get Conversations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Conversations": {
+      "main": [
+        [
+          {
+            "node": "Build Conversation History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Conversation History": {
+      "main": [
+        [
+          {
+            "node": "Support Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Support Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Knowledge Base Search": {
+      "ai_tool": [
+        [
+          {
+            "node": "Support Agent",
+            "type": "ai_tool",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Knowledge Base Search",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent Output": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Support Agent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Support Agent": {
+      "main": [
+        [
+          {
+            "node": "Agent Needs Human?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Agent Needs Human?": {
+      "main": [
+        [
+          {
+            "node": "Send Holding Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Holding Reply": {
+      "main": [
+        [
+          {
+            "node": "Assign To Human Group",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assign To Human Group": {
+      "main": [
+        [
+          {
+            "node": "Log Escalation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Answer": {
+      "main": [
+        [
+          {
+            "node": "Mark Resolved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Resolved": {
+      "main": [
+        [
+          {
+            "node": "Log Resolution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

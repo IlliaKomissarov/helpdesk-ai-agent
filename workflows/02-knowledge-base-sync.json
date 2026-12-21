@@ -1,0 +1,450 @@
+{
+  "name": "02 Knowledge Base Sync",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Weekly knowledge base refresh\n\nPulls tickets that were updated recently, keeps only resolved ones with a real agent reply, rebuilds one document per ticket, replaces the old vectors for that ticket and stores the new chunks in Qdrant.\n\nA watermark stored in workflow static data means a failed run is picked up again next time.",
+        "height": 240,
+        "width": 720,
+        "color": 7
+      },
+      "id": "2fa0ea6f-6175-577d-8306-6b87da73e21e",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1500,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 6
+            }
+          ]
+        }
+      },
+      "id": "0b1f71a0-4a26-56cb-9a41-e7e8f4dd5fb0",
+      "name": "Every Monday 06:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -1500,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Window = last successful sync (or LOOKBACK_DAYS) minus a safety overlap.\nconst LOOKBACK_DAYS = 8;\nconst OVERLAP_HOURS = 24;\nconst state = $getWorkflowStaticData('global');\nconst now = new Date();\nconst base = state.lastSync ? new Date(state.lastSync) : new Date(now.getTime() - LOOKBACK_DAYS * 86400000);\nconst since = new Date(base.getTime() - OVERLAP_HOURS * 3600000).toISOString();\nreturn [{ json: { since, runStartedAt: now.toISOString(), retryIds: state.retryIds || [] } }];"
+      },
+      "id": "586458f8-d36d-55d4-936b-5e10fc884aa1",
+      "name": "Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1260,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://' + $env.HELPDESK_DOMAIN + '.freshdesk.com/api/v2/tickets' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "updated_since",
+              "value": "={{ $json.since }}"
+            },
+            {
+              "name": "per_page",
+              "value": "100"
+            },
+            {
+              "name": "order_by",
+              "value": "updated_at"
+            }
+          ]
+        }
+      },
+      "id": "a6717dd8-171e-5761-b8d5-ef0c4ec55a3c",
+      "name": "List Updated Tickets",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -1020,
+        300
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Helpdesk API key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Keep resolved (4) and closed (5) tickets only, minus anything that should never become KB material.\nconst STATUS = { 4: 'Resolved', 5: 'Closed' };\nconst EXCLUDE_TAGS = ['no-kb'];\nconst EXCLUDE_TYPES = ['Spam', 'GDPR'];\nconst EXCLUDE_SUBJECTS = [/automatic reply/i, /auto[\\s-]?reply/i, /out of (the )?office/i, /undeliverable/i, /delivery (status|failure)/i];\nconst seen = new Set();\nconst out = [];\nfor (const item of $input.all()) {\n  const list = Array.isArray(item.json.body) ? item.json.body : (Array.isArray(item.json) ? item.json : [item.json]);\n  for (const t of list) {\n    if (!t || !STATUS[t.status] || seen.has(t.id)) continue;\n    if ((t.tags || []).some(x => EXCLUDE_TAGS.includes(x))) continue;\n    if (EXCLUDE_TYPES.includes(t.type)) continue;\n    if (EXCLUDE_SUBJECTS.some(r => r.test(t.subject || ''))) continue;\n    seen.add(t.id);\n    out.push({ json: { id: t.id, subject: t.subject, type: t.type } });\n  }\n}\nreturn out;"
+      },
+      "id": "66dab2d6-f899-5285-bc5f-ea33c2603a16",
+      "name": "Filter Resolved",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -780,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ 'https://' + $env.HELPDESK_DOMAIN + '.freshdesk.com/api/v2/tickets/{{ $json.id }}/conversations' }}",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth"
+      },
+      "id": "86758e27-6c0c-53d8-bcb1-7a4c19b6a4f2",
+      "name": "Get Conversations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -540,
+        300
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "name": "Helpdesk API key"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// One plain-text document per ticket: subject, customer question, the public replies that solved it.\nconst SEP = '\\n\\n----------------------------------------\\n\\n';\nconst listed = $('Filter Resolved').item.json;\nconst convs = Array.isArray($json.body) ? $json.body : [];\nif ($json.error || !convs.length) {\n  return { json: { ticket_id: String(listed.id), fetch_failed: true, skip_reason: 'could not read conversations, retried next run' } };\n}\nconst publicReplies = convs.filter(c => !c.private && !c.incoming && String(c.body_text || '').trim().length > 40);\nif (!publicReplies.length) {\n  return { json: { ticket_id: String(listed.id), fetch_failed: false, skipped: true, skip_reason: 'no human reply' } };\n}\nconst customer = convs.filter(c => c.incoming).map(c => String(c.body_text || '').trim()).filter(Boolean)[0] || '';\nconst content = [\n  `Ticket ${listed.id} (${listed.type || 'untyped'})`,\n  `Subject: ${listed.subject}`,\n  `Customer question:\\n${customer}`,\n  `Resolution:\\n${publicReplies.map(c => String(c.body_text).trim()).join(SEP)}`,\n].join(SEP);\nreturn { json: { ticket_id: String(listed.id), content, fetch_failed: false, skipped: false } };",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "6fd725e1-6497-5161-90d4-89dfb7921627",
+      "name": "Build KB Document",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -300,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !$json.fetch_failed && !$json.skipped }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "dff3585f-8ad3-55de-9f8b-9b0f01ad222e",
+      "name": "Has Document?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -60,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.QDRANT_URL + '/collections/support_kb/points/delete' }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "api-key",
+              "value": "={{ $env.QDRANT_API_KEY }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filter: { must: [{ key: \"metadata.ticket_id\", match: { value: $json.ticket_id } }] } }) }}"
+      },
+      "id": "3221f8a4-1da7-52be-bf6e-6f5f0db9b9b4",
+      "name": "Delete Old Vectors",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        180,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "insert",
+        "qdrantCollection": {
+          "__rl": true,
+          "value": "support_kb",
+          "mode": "list",
+          "cachedResultName": "support_kb"
+        },
+        "options": {
+          "contentPayloadKey": "content"
+        }
+      },
+      "id": "7fd6e8f4-7730-5e7d-96d4-1010a3ec56ae",
+      "name": "Qdrant Store",
+      "type": "@n8n/n8n-nodes-langchain.vectorStoreQdrant",
+      "typeVersion": 1.3,
+      "position": [
+        420,
+        200
+      ],
+      "credentials": {
+        "qdrantApi": {
+          "name": "Qdrant account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "model": "text-embedding-3-small",
+        "options": {}
+      },
+      "id": "4469bb18-01e4-5dfc-a28f-a7105ec9cce7",
+      "name": "Embeddings",
+      "type": "@n8n/n8n-nodes-langchain.embeddingsOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        420,
+        440
+      ],
+      "credentials": {
+        "openAiApi": {
+          "name": "OpenAI account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsonMode": "expressionData",
+        "jsonData": "={{ $json.content }}",
+        "options": {
+          "metadata": {
+            "metadataValues": [
+              {
+                "name": "ticket_id",
+                "value": "={{ $json.ticket_id }}"
+              }
+            ]
+          }
+        }
+      },
+      "id": "455f11c8-eea9-5baa-ab8a-b644dee9ee70",
+      "name": "Document Loader",
+      "type": "@n8n/n8n-nodes-langchain.documentDefaultDataLoader",
+      "typeVersion": 1.1,
+      "position": [
+        560,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "chunkSize": 1500,
+        "chunkOverlap": 150,
+        "options": {}
+      },
+      "id": "d025bc22-e939-5d02-a7be-a54736f8852c",
+      "name": "Text Splitter",
+      "type": "@n8n/n8n-nodes-langchain.textSplitterRecursiveCharacterTextSplitter",
+      "typeVersion": 1,
+      "position": [
+        560,
+        620
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Everything written: move the watermark forward. Tickets that failed to load are retried next run.\nconst cfg = $('Config').first().json;\nconst docs = $('Build KB Document').all();\nconst failed = [...new Set(docs.filter(i => i.json.fetch_failed).map(i => i.json.ticket_id))];\nconst state = $getWorkflowStaticData('global');\nstate.lastSync = cfg.runStartedAt;\nstate.retryIds = failed;\nreturn [{ json: { lastSync: cfg.runStartedAt, processed: docs.length - failed.length, failedWillRetry: failed } }];"
+      },
+      "id": "35eb5ebd-077c-56e3-9da4-3a3e156f20c4",
+      "name": "Save Watermark",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        200
+      ]
+    }
+  ],
+  "connections": {
+    "Every Monday 06:00": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "List Updated Tickets",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List Updated Tickets": {
+      "main": [
+        [
+          {
+            "node": "Filter Resolved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Resolved": {
+      "main": [
+        [
+          {
+            "node": "Get Conversations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Conversations": {
+      "main": [
+        [
+          {
+            "node": "Build KB Document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build KB Document": {
+      "main": [
+        [
+          {
+            "node": "Has Document?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Document?": {
+      "main": [
+        [
+          {
+            "node": "Delete Old Vectors",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Save Watermark",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Old Vectors": {
+      "main": [
+        [
+          {
+            "node": "Qdrant Store",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Qdrant Store": {
+      "main": [
+        [
+          {
+            "node": "Save Watermark",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Embeddings": {
+      "ai_embedding": [
+        [
+          {
+            "node": "Qdrant Store",
+            "type": "ai_embedding",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Document Loader": {
+      "ai_document": [
+        [
+          {
+            "node": "Qdrant Store",
+            "type": "ai_document",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Text Splitter": {
+      "ai_textSplitter": [
+        [
+          {
+            "node": "Document Loader",
+            "type": "ai_textSplitter",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
